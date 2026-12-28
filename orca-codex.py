@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Organize local Orca chats once, via Codex App Server. Python 3.10+, macOS."""
+"""Organize Orca chats and show dispatch progress via Codex App Server on macOS."""
 import argparse
 import contextlib
 from datetime import datetime
@@ -26,14 +26,13 @@ ORCA_TASKS = HOME / 'Library/Application Support/orca/orchestration.db'
 BUNDLED = Path('/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex')
 LABEL = 'local.orca.codex-organizer'
 
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 ENTRY = DATA / 'orca-codex.py'
 LINK = HOME / '.local/bin/orca-codex'
 AGENT = HOME / 'Library/LaunchAgents' / (LABEL + '.plist')
 RULES = DATA / 'rules.json'
 DEFAULT_RULES = {
-    'bot_names': {}, 'project_sections': {}, 'bot_sections': {}, 'history': {},
-    'default_sections': {'bot': 'Orca Bots', 'automation': 'Orca Automations', 'misc': 'Orca 工作区'},
+    'bot_names': {}, 'sections': {'orca': 'Orca', 'automation': 'Automations'}, 'history': {},
 }
 BOT_HEADING = '## Worker 命名与会话组织规范'
 BOT_TEXT = '''## Worker 命名与会话组织规范
@@ -316,13 +315,13 @@ def project_of(cwd):
 
 
 def suggest(row, rules):
-    prompt = row['prompt'].strip()
+    prompt = (row['prompt'] or '').strip()
     name = row['name'] or ''
     cwd = Path(row['cwd'])
-    default = rules['default_sections']
+    default = rules.get('default_sections', {})
     bot = cwd.name.casefold() if cwd.parent == HOME / '.orca/bots' else ''
     bot_name = rules['bot_names'].get(bot, cwd.name)
-    bot_group = rules['bot_sections'].get(bot, default['bot'])
+    bot_group = rules.get('bot_sections', {}).get(bot, default.get('bot', 'Orca'))
     automated = prompt.startswith('[Orca sent this automation run')
     main = bot and prompt.startswith('[Orca: you are in your first run')
     worker = prompt.startswith('You are working inside Orca,') and 'dispatched worker' in prompt[:220]
@@ -333,7 +332,7 @@ def suggest(row, rules):
     if project.casefold() in ('home', 'workspaces', 'projects', 'pinned'):
         project = ''
     if automated:
-        section = default['automation']
+        section = default.get('automation', 'Automations')
         subject = first_subject(prompt) or '定时任务'
         title = clean(f'{bot_name} · {subject}')
     elif main:
@@ -349,9 +348,9 @@ def suggest(row, rules):
             if not subject:
                 subject = cwd.name
         if project:
-            section = rules['project_sections'].get(project.casefold(), clean(project, 40))
+            section = rules.get('project_sections', {}).get(project.casefold(), clean(project, 40))
         else:
-            section = bot_group if bot else default['misc']
+            section = bot_group if bot else default.get('misc', 'Orca')
         if not subject:
             subject = datetime.fromtimestamp(row['created_at']).strftime('会话 %m-%d %H:%M')
         prefix = bot_name if bot else project
@@ -359,7 +358,11 @@ def suggest(row, rules):
             subject = f'{prefix} · {subject}'
         title = clean(subject)
     title = override.get('title', title)
-    section = override.get('section', section)
+    if 'sections' in rules:
+        key = 'automation' if automated else 'orca'
+        section = rules['sections'].get(key, DEFAULT_RULES['sections'][key])
+    else:
+        section = override.get('section', section)
     if name.strip() and not (main and name == 'Home'):
         title = None
     if row['thread_section_id'] or row['project_id']:
@@ -385,9 +388,9 @@ def section_id(server, sections, state, name):
     if not key or key == 'pinned':
         raise ValueError('分区名称无效')
     known = state['sections'].get(key)
-    if known in sections:
-        return known
     matches = [sid for sid, label in sections.items() if label.casefold() == key]
+    if known in matches:
+        return known
     if len(matches) > 1:
         raise RuntimeError(f'有多个同名分区 {name}，请在 rules.json 指定唯一名称')
     if matches:
@@ -405,13 +408,18 @@ def process(db, server, state, sections, rules, tid, apply, quiet):
     if not row:
         return
     record = state['threads'].get(tid)
+    if record and record['done']:
+        return
+    suggestion = suggest(row, rules)
+    if suggestion is None:
+        return
+    title, section = suggestion
     if not record:
-        suggestion = suggest(row, rules)
-        if suggestion is None:
-            return
-        title, section = suggestion
         record = {'at': now(), 'before': {'name': row['name'], 'section': row['thread_section_id']},
                   'title': title, 'group': section, 'changes': [], 'done': False}
+    elif record['group'] and row['thread_section_id'] != record.get('section', ''):
+        # An interrupted run may still point at a removed project section.
+        record = dict(record, group=section)
     if not quiet:
         print(tid, record['title'] or row['name'] or '保留原名', '→', record['group'] or '沿用现有位置')
     if not apply:
@@ -472,7 +480,178 @@ def sync(state, apply, quiet, tid):
     return len(visible), failures
 
 
+# A terminal result is stronger evidence than worker_presence, which may still say working.
+MARKS = {'已完成': '✓', '运行中': '▶', '待确认': '?', '失败': '!', '已停止': '–', '未知': '·'}
+SIDEBAR = DATA / 'sidebar-enabled'
+TREE = DATA / 'tree.json'
+
+
+def task_state(row, activity):
+    signals = {row['dispatch_state'], row['worker_state'], row['outcome']}
+    if signals & {'failed', 'error', 'failure'}:
+        return '失败'
+    if signals & {'cancelled', 'canceled', 'stopped', 'abandoned', 'superseded'}:
+        return '已停止'
+    if signals & {'succeeded', 'completed'}:
+        return '已完成'
+    if row['waiting'] or activity in ('blocked', 'waiting', 'awaitingApproval'):
+        return '待确认'
+    if activity in ('running', 'working', 'active') or 'running' in signals:
+        return '运行中'
+    return '未知'
+
+
+def dispatch_rows():
+    with contextlib.closing(readonly(ORCA_TASKS)) as db:
+        db.row_factory = sqlite3.Row
+        return db.execute('''
+            SELECT d.id, d.run_id, d.task_id, d.creator_dispatch_id AS parent,
+                   r.coordinator_orca_session_id AS boss, d.assignee_orca_session_id AS worker,
+                   d.status AS dispatch_state, w.state AS worker_state,
+                   CASE WHEN json_valid(t.result) AND t.status='completed' AND d.status='completed'
+                        THEN json_extract(t.result,'$.outcome') END AS outcome,
+                   EXISTS(SELECT 1 FROM question_threads q WHERE q.dispatch_id=d.id
+                          AND q.answered_at IS NULL AND q.closed_at IS NULL) AS waiting,
+                   substr(t.spec,1,280) AS task, substr(r.objective,1,100) AS objective
+            FROM dispatch_contexts d JOIN tasks t ON t.id=d.task_id
+            JOIN runs r ON r.id=d.run_id LEFT JOIN worker_dispatches w ON w.dispatch_id=d.id
+            ORDER BY d.dispatched_at, d.id
+        ''').fetchall()
+
+
+def session_info(records, sid):
+    if not sid:
+        return None, None
+    found = records.execute('''SELECT json_extract(record_json,'$.providerHandleChain[#-1].handle.threadId'),
+                             json_extract(record_json,'$.lastTurn.state')
+                             FROM agent_session_records WHERE session_id=?''', (sid,)).fetchone()
+    return found or (None, None)
+
+
+def build_tree(db, known):
+    domain = ORCA_TASKS.with_name('agent-session-domain.db')
+    if not domain.exists() or not ORCA_TASKS.exists():
+        return []
+    rules = json.loads(RULES.read_text()) if RULES.exists() else DEFAULT_RULES
+    groups = {}
+    with contextlib.closing(readonly(domain)) as records:
+        for order, row in enumerate(dispatch_rows()):
+            tid, activity = session_info(records, row['worker'])
+            worker = snapshot(db, tid) if tid in known else None
+            if not worker:
+                continue
+            boss, _ = session_info(records, row['boss'])
+            owner = snapshot(db, boss) if boss in known else None
+            project = project_of(worker['cwd']) or 'Orca'
+            name = Path(owner['cwd']).name if owner else '协调器'
+            bot = rules['bot_names'].get(name.casefold(), name)
+            group = groups.setdefault((project, row['run_id']), {
+                'project': project, 'bot': bot, 'run': row['run_id'],
+                'owner': boss if owner else None, 'goal': clean(row['objective'] or ''), 'items': []})
+            record = known[tid]
+            original = worker['name']
+            if original and original in (record.get('compact'), record.get('pending_name')):
+                original = record.get('title')
+            title = original or first_subject(row['task'] or '') or Path(worker['cwd']).name
+            group['items'].append({
+                'id': row['id'], 'parent': row['parent'], 'thread': tid, 'order': order,
+                'title': clean(title.removeprefix(project + ' · '), 48),
+                'status': task_state(row, activity), 'workspace': Path(worker['cwd']).name,
+            })
+    return sorted(groups.values(), key=lambda group: group['items'][-1]['order'], reverse=True)
+
+
+def print_tree(groups):
+    if not groups:
+        print('暂无已关联的 Orca 派工')
+    for group in groups:
+        link = f"  codex://threads/{group['owner']}" if group['owner'] else ''
+        print(f"{group['project']} / {group['bot']} · {group['goal']}{link}")
+        ids = {item['id'] for item in group['items']}
+        children = {}
+        for item in group['items']:
+            parent = item['parent'] if item['parent'] in ids else None
+            children.setdefault(parent, []).append(item)
+        stack = [(item, 1) for item in reversed(children.get(None, []))]
+        while stack:
+            item, depth = stack.pop()
+            indent = '  ' * depth
+            print(f"{indent}{item['status']}  {item['title']}  codex://threads/{item['thread']}")
+            stack.extend((child, depth + 1) for child in reversed(children.get(item['id'], [])))
+
+
+def sidebar_titles(groups, records):
+    titles = {}
+    totals = {}
+    latest = {}
+    for group in groups:
+        owner = group['owner']
+        if owner:
+            totals.setdefault(owner, []).extend(group['items'])
+        for item in group['items']:
+            tid = item['thread']
+            if tid not in latest or item['order'] > latest[tid]['order']:
+                latest[tid] = item
+    for tid, item in latest.items():
+        base = records[tid].get('title')
+        if base:
+            titles[tid] = f"{MARKS[item['status']]} {base}"
+    for owner, items in totals.items():
+        base = records[owner].get('title')
+        if base and owner not in titles:
+            finished = sum(item['status'] == '已完成' for item in items)
+            attention = sum(item['status'] in ('待确认', '失败') for item in items)
+            suffix = f'需处理 {attention}' if attention else f'{finished}/{len(items)}'
+            titles[owner] = f'{base} · {suffix}'
+    return titles
+
+
+def update_titles(db, server, state, visible, titles):
+    for tid, record in visible.items():
+        base = record.get('title')
+        if not base or 'name' not in record['changes'] or not record['done']:
+            continue
+        target = titles.get(tid, base)
+        previous = record.get('compact', base)
+        if previous == target and 'pending_name' not in record:
+            continue
+        row = checked_row(db, server, tid)
+        if not row or row['name'] not in (previous, record.get('pending_name', previous)):
+            continue
+        if row['name'] != target:
+            record['pending_name'] = target
+            save(STATE, state)
+            server.call('thread/name/set', {'threadId': tid, 'name': target})
+            check = checked_row(db, server, tid)
+            if not check or check['name'] != target:
+                raise RuntimeError('侧栏标题回读失败')
+        record.pop('pending_name', None)
+        record['compact'] = target
+        save(STATE, state)
+
+
+def refresh_sidebar(state, action):
+    with contextlib.closing(open_index()) as db, contextlib.closing(AppServer()) as server:
+        server.initialize()
+        records = state['threads']
+        visible = {tid: records[tid] for tid in server.visible(list(records))}
+        if action == 'sidebar-off':
+            update_titles(db, server, state, visible, {})
+            TREE.unlink(missing_ok=True)
+            SIDEBAR.unlink(missing_ok=True)
+            return
+        groups = build_tree(db, visible)
+        if action == 'tree':
+            print_tree(groups)
+            return
+        if action == 'sidebar-on':
+            SIDEBAR.touch()
+        save(TREE, {'time': now(), 'groups': groups})
+        update_titles(db, server, state, visible, sidebar_titles(groups, visible))
+
+
 def status(state):
+    print('紧凑侧栏', '已启用' if SIDEBAR.exists() else '已关闭')
     records = [r for r in state['threads'].values() if r['done']]
     running = '已加载' if service_loaded() else '未加载'
     print(f'自动整理 {running}', '已暂停' if PAUSED.exists() else '每 60 秒检查一次')
@@ -487,7 +666,8 @@ def status(state):
 def run():
     parser = argparse.ArgumentParser(description='整理本机 Orca 创建的 Codex 会话。默认仅预览。')
     parser.add_argument('action', nargs='?', default='preview',
-                        choices=('install', 'uninstall', 'preview', 'sync', 'status', 'pause', 'resume', 'scheduled'))
+                        choices=('install', 'uninstall', 'preview', 'sync', 'status', 'pause', 'resume', 'scheduled',
+                                 'tree', 'sidebar-on', 'sidebar-off'))
     parser.add_argument('--version', action='version', version=VERSION)
     parser.add_argument('--auto', action='store_true', help='安装时启用每分钟同步')
     parser.add_argument('--bot-rules', action='store_true', help='安装时向已有 Orca Bot 添加命名规范')
@@ -520,13 +700,22 @@ def run():
                 install(args.auto, args.bot_rules)
                 return 0
             if args.action == 'uninstall':
+                if SIDEBAR.exists() and STATE.exists():
+                    refresh_sidebar(json.loads(STATE.read_text()), 'sidebar-off')
                 uninstall()
                 return 0
             state = json.loads(STATE.read_text()) if STATE.exists() else {'threads': {}, 'sections': {}}
             if args.action == 'status':
                 status(state)
                 return 0
+            if args.action in ('tree', 'sidebar-on', 'sidebar-off'):
+                refresh_sidebar(state, args.action)
+                if args.action != 'tree':
+                    status(state)
+                return 0
             count, errors = sync(state, args.action != 'preview', quiet, args.thread)
+            if SIDEBAR.exists() and args.action in ('scheduled', 'sync') and not args.thread:
+                refresh_sidebar(state, args.action)
         except Exception as exc:
             count, errors = 0, [f'{type(exc).__name__} {str(exc)[:240]}']
         if quiet:

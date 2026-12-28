@@ -1,0 +1,15 @@
+{
+  "name": "agent-tree",
+  "version": "1.1.0",
+  "description": "按项目查看本机 Orca 派工树、任务状态和关联的 Codex 会话。",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Agent Tree",
+    "shortDescription": "查看 Orca 主 Bot 与 Worker 的任务和状态",
+    "category": "Productivity",
+    "defaultPrompt": [
+      "按项目查看 Orca 派工树",
+      "只列出 Orca 里需要我处理的 Worker"
+    ]
+  }
+}
